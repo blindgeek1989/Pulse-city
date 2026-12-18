@@ -16,6 +16,7 @@ import { ColorblindManager, ColorblindMode } from './engine/ColorblindManager.js
 import { AssetLoader } from './engine/AssetLoader.js';
 import { SpeechManager } from './engine/SpeechManager.js';
 import { PerformanceMonitor } from './engine/PerformanceMonitor.js';
+import { StoryManager }       from './engine/StoryManager.js';
 import pulseShaderSource     from './engine/pulse.glsl?raw';
 import colorblindShaderSource from './engine/colorblind.glsl?raw';
 import { updateCaption, togglePanel } from './stores.js';
@@ -80,6 +81,13 @@ async function init() {
   sky.diffuse      = new BABYLON.Color3(0.15, 0.08, 0.25);   // cool purple sky
   sky.groundColor  = new BABYLON.Color3(0.01, 0.002, 0.02);  // near-black ground bounce
 
+  // Directional moonlight — provides surface depth cues and casts shadows.
+  const moon = new BABYLON.DirectionalLight('moon', new BABYLON.Vector3(-0.4, -1, 0.6), scene);
+  moon.position  = new BABYLON.Vector3(50, 80, -60);
+  moon.diffuse   = new BABYLON.Color3(0.18, 0.22, 0.38);   // cool blue-white
+  moon.specular  = new BABYLON.Color3(0.04, 0.04, 0.10);
+  moon.intensity = 0.9;
+
   // ── Scene geometry ─────────────────────────────────────────────────────
   const ground = BABYLON.MeshBuilder.CreateGround('ground', { width: 600, height: 600 }, scene);
   new BABYLON.PhysicsAggregate(ground, BABYLON.PhysicsShapeType.BOX, { mass: 0, friction: 0.8 }, scene);
@@ -87,9 +95,18 @@ async function init() {
 
   const asphaltMat = new BABYLON.PBRMaterial('asphalt', scene);
   asphaltMat.albedoColor = new BABYLON.Color3(0.02, 0.02, 0.035);
-  asphaltMat.metallic    = 0.15;   // wet road sheen
-  asphaltMat.roughness   = 0.28;
-  ground.material = asphaltMat;
+  asphaltMat.metallic    = 0.0;    // non-metallic; Fresnel drives the reflection
+  asphaltMat.roughness   = 0.18;   // smooth wet surface
+  ground.material        = asphaltMat;
+  ground.receiveShadows  = true;
+
+  // MirrorTexture simulates standing water on rain-slicked asphalt.
+  // renderList is populated after all city content is built (_buildMirrorList).
+  const mirrorTex = new BABYLON.MirrorTexture('ground_mirror', 512, scene, true);
+  mirrorTex.mirrorPlane        = new BABYLON.Plane(0, -1, 0, 0);
+  mirrorTex.level              = 0.35;
+  mirrorTex.adaptiveBlurKernel = 24;
+  asphaltMat.reflectionTexture = mirrorTex;
 
   const playerMesh = BABYLON.MeshBuilder.CreateCapsule('player', {
     height: PLAYER_HEIGHT,
@@ -117,8 +134,8 @@ async function init() {
 
   // ── Neon glow layer ────────────────────────────────────────────────────
   const glow = new BABYLON.GlowLayer('neonGlow', scene);
-  glow.intensity      = 2.2;
-  glow.blurKernelSize = 96;
+  glow.intensity      = 1.4;   // tighter, less bloom smear — more realistic neon
+  glow.blurKernelSize = 48;
 
   // ── Night sky dome ─────────────────────────────────────────────────────
   // Large inside-out sphere textured with a starfield + horizon neon glow.
@@ -179,17 +196,38 @@ async function init() {
     scene,
   );
 
+  // ── SSAO2 ambient occlusion ────────────────────────────────────────────
+  // Created before DefaultRenderingPipeline so it runs earlier in the camera
+  // post-process chain.  Halved ssaoRatio keeps it fast on mid-range GPUs.
+  const ssao = new BABYLON.SSAO2RenderingPipeline(
+    'ssao2', scene, { ssaoRatio: 0.5, blurRatio: 1.0 }, [camera],
+  );
+  ssao.radius        = 1.5;
+  ssao.totalStrength = 1.8;
+  ssao.base          = 0.3;
+  ssao.minZAspect    = 0.25;
+  ssao.expensiveBlur = false;
+
   // ── Cinematic post-process pipeline ───────────────────────────────────
   // Applied before our custom camera PostProcesses (pipeline runs first).
   const pipeline = new BABYLON.DefaultRenderingPipeline('cyberpunk', false, scene, [camera]);
   pipeline.fxaaEnabled             = true;
   pipeline.bloomEnabled            = true;
-  pipeline.bloomThreshold          = 0.75;  // only brightest pixels bloom
-  pipeline.bloomWeight             = 0.25;
-  pipeline.bloomKernel             = 64;
+  pipeline.bloomThreshold          = 0.82;   // only very brightest pixels bloom
+  pipeline.bloomWeight             = 0.14;   // lighter bloom = tighter, more realistic
+  pipeline.bloomKernel             = 32;
   pipeline.bloomScale              = 0.5;
   pipeline.chromaticAberrationEnabled = true;
   pipeline.chromaticAberration.aberrationAmount = 1.0;  // subtle glitch fringe
+
+  // ACES tone mapping + slight contrast lift — prevents HDR blow-out
+  // and gives the neon lights cinematic punch against dark buildings.
+  pipeline.imageProcessingEnabled = true;
+  pipeline.imageProcessing.toneMappingEnabled = true;
+  pipeline.imageProcessing.toneMappingType    =
+    BABYLON.ImageProcessingConfiguration.TONEMAPPING_ACES;
+  pipeline.imageProcessing.exposure = 1.1;
+  pipeline.imageProcessing.contrast = 1.3;
 
   // ── Accessibility observer ─────────────────────────────────────────────
   const a11y = new AccessibilityObserver(scene);
@@ -282,7 +320,8 @@ async function init() {
 
   // Building helper — dark concrete body + window DynamicTexture emissive.
   // Returns { mesh, x, z, w, d, h, er, eg, eb } for roof-strip pass below.
-  const _bData = [];
+  const _bData     = [];
+  const _buildMeshes = [];   // shadow caster list — populated inside _building()
   function _building(id, x, z, w, d, h, er, eg, eb) {
     const b   = BABYLON.MeshBuilder.CreateBox(id, { width: w, height: h, depth: d }, scene);
     b.position.set(x, h / 2, z);
@@ -295,8 +334,14 @@ async function init() {
     const winTex      = _winTex(Math.max(4, Math.round(w * 1.2)), Math.max(8, Math.round(h * 0.9)));
     mat.emissiveTexture = winTex;
     mat.emissiveColor   = new BABYLON.Color3(0.9, 0.9, 0.9);
-    b.material = mat;
+    // Clearcoat simulates a thin glass or wet-concrete layer over the building face.
+    mat.clearCoat.isEnabled = true;
+    mat.clearCoat.intensity = 0.4;
+    mat.clearCoat.roughness = 0.25;
+    b.material        = mat;
+    b.receiveShadows  = true;
     _bData.push({ id, x, z, w, d, h, er, eg, eb });
+    _buildMeshes.push(b);
     return b;
   }
 
@@ -319,6 +364,13 @@ async function init() {
   _building('bD1', -22, -22, 9, 10, 34, 1.00, 0.00, 0.60);
   _building('bD2', -30, -36, 7,  8, 26, 0.00, 1.00, 0.60);
   _building('bD3', -18, -50, 8, 10, 44, 0.60, 0.20, 1.00);
+
+  // Shadow generator — downtown buildings cast moonlight shadows on the ground.
+  const shadowGen = new BABYLON.ShadowGenerator(1024, moon);
+  shadowGen.useBlurExponentialShadowMap = true;
+  shadowGen.blurKernel      = 8;
+  shadowGen.filteringQuality = BABYLON.ShadowGenerator.QUALITY_MEDIUM;
+  for (const mesh of _buildMeshes) shadowGen.addShadowCaster(mesh, true);
 
   // ── Roof neon strips + building-top point lights ───────────────────────
   for (const { id, x, z, w, d, h, er, eg, eb } of _bData) {
@@ -438,7 +490,7 @@ async function init() {
     'Can\'t stop — got a delivery. The net never sleeps and neither do I.');
   _npc('npc-hacker',   2, 38,
     'Street Hacker',
-    'They took my rig but they can\'t take my mind. I can still see through the corporate feeds — all of it.');
+    'ECHO came through here two hours ago. Nexus Corp transport picked them up, headed north toward the towers. The data ECHO found — every neural implant in the city is a surveillance node. And Nexus knows you\'re looking.');
 
   // Helper: find nearest NPC within reach and play their dialog via speech.
   function interactWithNearbyNPC() {
@@ -449,8 +501,12 @@ async function init() {
       if (d < nearestDist) { nearestDist = d; nearest = npc; }
     }
     if (nearest) {
-      speech.speak(`${nearest.label} says: ${nearest.dialog}`, { interrupt: true });
-      announce(`${nearest.label}: ${nearest.dialog}`);
+      // Spatial ping lets the player localize the speaker by ear, then voice fires.
+      playNPCDirectionalCue(nearest.mesh.position);
+      setTimeout(() => {
+        speech.speak(`${nearest.label} says: ${nearest.dialog}`, { interrupt: true });
+        announce(`${nearest.label}: ${nearest.dialog}`);
+      }, 310);
     } else {
       speech.speak('Nobody close enough to talk to. Move toward a beacon and try again.', { interrupt: true });
     }
@@ -583,7 +639,7 @@ async function init() {
   spatial.register(mntWP, { type: NodeType.WAYPOINT, label: 'Mountains' });
 
   _npc('npc-mnt1',  10, 175, 'Mountain Guide',
-    'Altitude changes things. The air is different. People are different. Corporate signals don\'t reach this high.');
+    'Someone left a data cache at the ridge marker tonight. Came through fast, looked like they were running. I didn\'t touch it. It\'s exactly where they left it.');
   _npc('npc-mnt2', -15, 220, 'Climber',
     'Those peaks ahead? Nobody owns them. No surveillance. No corps. Pure rock. Want to climb with me?');
 
@@ -661,7 +717,7 @@ async function init() {
   _npc('npc-c2a', 170, 5,  'Tech Worker',
     'Arcadia Heights runs on clean energy. No neon, no noise — just pure data flow. Different vibe to downtown.');
   _npc('npc-c2b', 195, -15, 'Street Artist',
-    'They tried to make this place sterile. We put the art back. See that mural on block seven? That\'s ours.');
+    'Someone moved into the old server complex tonight. Kept saying "the evidence is live". Corp surveillance drones started circling an hour ago. Something big is happening.');
 
   // ── Extended road lane markings for outer districts ────────────────────────
   // The inner road markings cover ±45. These extend the N-S and E-W roads further.
@@ -680,6 +736,16 @@ async function init() {
     mX.emissiveColor = new BABYLON.Color3(0.7, 0.5, 0.0);
     dX.material = mX;
   }
+
+  // Populate ground mirror — reflects all visible city structures.
+  // Called here so all district meshes (buildings, signs, NPCs) are in scene.meshes.
+  function _buildMirrorList() {
+    for (const m of scene.meshes) {
+      if (m === ground || m === skyDome || m === playerMesh) continue;
+      if (m.isVisible) mirrorTex.renderList.push(m);
+    }
+  }
+  _buildMirrorList();
 
   // ── Vehicles — waypoint-routed open world cars ───────────────────────────
   // Cars follow ordered Vector3 waypoint arrays.  They navigate city streets,
@@ -845,7 +911,62 @@ async function init() {
     rumbleF.connect(rumbleG);
     rumbleG.connect(audioContext.destination);
     rumble.start();
+
+    // Layer 4 — rainfall: highpass-filtered white noise produces convincing rain.
+    const rainNoiseBuf  = audioContext.createBuffer(1, sr * 2, sr);
+    const rainNoiseData = rainNoiseBuf.getChannelData(0);
+    for (let i = 0; i < rainNoiseData.length; i++) rainNoiseData[i] = Math.random() * 2 - 1;
+    const rainNoiseSrc  = audioContext.createBufferSource();
+    rainNoiseSrc.buffer = rainNoiseBuf;
+    rainNoiseSrc.loop   = true;
+    const rainHpf       = audioContext.createBiquadFilter();
+    rainHpf.type        = 'highpass';
+    rainHpf.frequency.value = 3200;
+    const rainNoiseGain = audioContext.createGain();
+    rainNoiseGain.gain.value = 0.038;
+    rainNoiseSrc.connect(rainHpf);
+    rainHpf.connect(rainNoiseGain);
+    rainNoiseGain.connect(audioContext.destination);
+    rainNoiseSrc.start();
   }
+
+  // ── Rain particle system ───────────────────────────────────────────────────
+  // Emitter is parented to playerMesh so the curtain of rain follows the player.
+  // DynamicTexture streak avoids the need for an external asset.
+  const rainTex = new BABYLON.DynamicTexture('rainTex', { width: 4, height: 16 }, scene, false);
+  const rainCtx = rainTex.getContext();
+  const rainGrd = rainCtx.createLinearGradient(0, 0, 0, 16);
+  rainGrd.addColorStop(0,   'rgba(180,210,255,0)');
+  rainGrd.addColorStop(0.4, 'rgba(180,210,255,0.9)');
+  rainGrd.addColorStop(1,   'rgba(180,210,255,0)');
+  rainCtx.fillStyle = rainGrd;
+  rainCtx.fillRect(0, 0, 4, 16);
+  rainTex.update();
+
+  const rainPS = new BABYLON.ParticleSystem('rain', 1800, scene);
+  rainPS.particleTexture = rainTex;
+  rainPS.emitter         = playerMesh;
+  rainPS.createBoxEmitter(
+    new BABYLON.Vector3(-0.02, -1, -0.02),
+    new BABYLON.Vector3( 0.02, -1,  0.02),
+    new BABYLON.Vector3(-55, 28, -55),
+    new BABYLON.Vector3( 55, 28,  55),
+  );
+  rainPS.color1      = new BABYLON.Color4(0.65, 0.78, 1.0, 0.4);
+  rainPS.color2      = new BABYLON.Color4(0.5,  0.65, 0.9, 0.2);
+  rainPS.colorDead   = new BABYLON.Color4(0,    0,    0,   0);
+  rainPS.minScaleX   = 0.03;
+  rainPS.maxScaleX   = 0.05;
+  rainPS.minScaleY   = 0.28;
+  rainPS.maxScaleY   = 0.46;
+  rainPS.minLifeTime = 1.0;
+  rainPS.maxLifeTime = 1.8;
+  rainPS.emitRate    = 950;
+  rainPS.minEmitPower = 10;
+  rainPS.maxEmitPower = 16;
+  rainPS.updateSpeed  = 0.025;
+  rainPS.gravity      = new BABYLON.Vector3(0.4, -18, 0);
+  rainPS.start();
 
   // ── Asset loader ───────────────────────────────────────────────────────
   // loadMesh wraps SceneLoader.ImportMeshAsync with the already-imported BABYLON,
@@ -976,6 +1097,38 @@ async function init() {
     osc.stop(t + 0.25);
   }
 
+  // Spatial direction cue fired before NPC dialogue — a brief HRTF-panned ping
+  // from the NPC's world-space position so screen-reader players can localize
+  // the speaker by ear before the speech synthesiser fires.
+  function playNPCDirectionalCue(worldPos) {
+    if (audioContext.state !== 'running') return;
+    const t  = audioContext.currentTime;
+    const pn = audioContext.createPanner();
+    pn.panningModel    = 'HRTF';
+    pn.distanceModel   = 'inverse';
+    pn.refDistance     = 1;
+    pn.maxDistance     = 20;
+    pn.rolloffFactor   = 2;
+    pn.positionX.value = worldPos.x;
+    pn.positionY.value = worldPos.y ?? 0.9;
+    pn.positionZ.value = worldPos.z;
+
+    const osc  = audioContext.createOscillator();
+    osc.type   = 'sine';
+    osc.frequency.setValueAtTime(620, t);
+    osc.frequency.exponentialRampToValueAtTime(340, t + 0.18);
+
+    const gain = audioContext.createGain();
+    gain.gain.setValueAtTime(0.42, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
+
+    osc.connect(gain);
+    gain.connect(pn);
+    pn.connect(audioContext.destination);
+    osc.start(t);
+    osc.stop(t + 0.25);
+  }
+
   // ── Footstep engine ────────────────────────────────────────────────────────
   // Continuous footsteps while any directional key is held.
   // Uses recursive setTimeout so the sprint cadence (280 ms) kicks in
@@ -1065,6 +1218,41 @@ async function init() {
   // 60-frame rolling window; wired into the render loop below.
   const perf = new PerformanceMonitor();
 
+  // ── Story system ────────────────────────────────────────────────────────
+  // "Signal Lost" — AXIOM searches Pulse City for their missing partner ECHO,
+  // who vanished while delivering evidence of a corporate surveillance program.
+  // Story beats auto-fire when the player walks into their trigger radius.
+  const story = new StoryManager({ speak: speech.speak.bind(speech), announce });
+
+  story.addBeat('downtown-barricade', { x: 0, z: 15 }, 12,
+    'The barricade is new — put up tonight. Someone does not want you going north.');
+
+  story.addBeat('suburb-relay', { x: 0, z: 95 }, 15,
+    'Your scanner picks up a data relay node. ECHO\'s signal bounced through here ' +
+    'ninety minutes ago. They were alive. The trail leads further north.');
+
+  story.addBeat('mountain-pass', { x: 5, z: 165 }, 22,
+    'The air changes. Thinner. Quieter. No surveillance signals this high. ' +
+    'Your scanner finds a data cache lodged at the ridge marker — ECHO\'s emergency drop. ' +
+    'The evidence is real. Nexus Corp has been harvesting neural implant data from ' +
+    'every citizen in Pulse City for three years. And ECHO found the kill switch.');
+
+  story.addBeat('forest-beacon', { x: 130, z: 85 }, 22,
+    'A faint beacon activates deep in the forest. ECHO\'s frequency. Weak but alive. ' +
+    'The signal is coming from Arcadia Heights to the east. Keep moving.');
+
+  story.addBeat('arcadia-echo', { x: 160, z: 0 }, 28,
+    'The signal strengthens. Then a voice — ECHO. ' +
+    'AXIOM. I\'m in the old server tower, lab complex, sublevel two. ' +
+    'I uploaded the evidence to seventeen resistance nodes. They cannot delete it now. ' +
+    'Come get me. The exit is on the east side.');
+
+  story.addBeat('resolution', { x: 200, z: 10 }, 22,
+    'You reach ECHO. The evidence is live across the network. ' +
+    'By morning every major outlet in the city will have it. ' +
+    'Nexus Corp\'s surveillance program, exposed. ' +
+    'The city will never be the same. You did it, AXIOM.');
+
   // ── Dev helpers ────────────────────────────────────────────────────────
   if (import.meta.env.DEV) {
     Object.assign(window, {
@@ -1152,11 +1340,12 @@ async function init() {
   window.addEventListener('keydown', function onFirstKey() {
     audioContext.resume().then(startCityAmbience);
     speech.speak(
-      'Welcome to Pulse City. ' +
-      'Press Tab to pulse scan and hear what surrounds you. ' +
-      'W A S D to move. Space to jump. F to interact with people nearby. ' +
-      'Screen reader users can now turn off their screen reader. ' +
-      'To turn off self-voicing, press Alt V. ' +
+      'Pulse City. 2:47 AM. ' +
+      'Your partner ECHO has gone silent. ' +
+      'Last known position: Neon District, north quadrant. ' +
+      'You have your Pulse Scanner and your ears. Find ECHO before dawn. ' +
+      'Press Tab to pulse scan. W A S D to move. F to interact with people. ' +
+      'Screen reader users: press Alt V to silence self-voicing. ' +
       'Press H for the full keyboard guide.',
     );
   }, { once: true, capture: true });
@@ -1169,6 +1358,7 @@ async function init() {
     perf.record(deltaMs);
     input.poll();
     cc.update(deltaS);
+    story.update(playerMesh.getAbsolutePosition());
 
     // Camera orbits the player
     camera.target.copyFrom(playerMesh.getAbsolutePosition());
@@ -1208,6 +1398,8 @@ async function init() {
 
   window.addEventListener('beforeunload', () => {
     perf.dispose();
+    story.dispose();
+    rainPS.dispose();
     speech.dispose();
     loader.dispose();
     colorblindPostProcess.dispose();
